@@ -195,6 +195,10 @@ _AUTHED_COOKIE = ""
 # --seed-urls: operator-supplied parameterized URLs forced into the sqli/param test set —
 # the fix for WebForms (__doPostBack) / SPA apps whose GET endpoints the link-crawl can't find.
 _SEED_URLS: list = []
+# Primary target for this invocation, pinned after parse_args. Used by
+# _wait_for_block_lift() to poll a WAF null-route back up after the watchdog
+# records TARGET BLOCKED (v-next fix 2026-12-08). Empty => no wait possible.
+_PRIMARY_TARGET = ""
 WORDLIST_DIR = os.path.join(BASE_DIR, "wordlists")
 HOME         = os.path.expanduser("~")
 GOBIN        = os.path.join(HOME, "go", "bin")
@@ -932,6 +936,27 @@ def _tool_bin(name: str) -> str:
     return name
 
 
+def _nuclei_rate_flags() -> str:
+    """OPSEC rate caps appended to every nuclei invocation.
+
+    nuclei's default concurrency (~25-50 sockets) is loud enough to trip a
+    fixed-window WAF null-route on modest hosts. Observed 2026-12-08: a CMS
+    template burst against the engagement target triggered the first
+    TARGET BLOCKED of the engagement (transient ~6-minute null-route; the
+    target self-recovered but every phase that ran inside the block window
+    reported false negatives). Cap requests/sec and concurrency to
+    low-and-slow defaults; override with VIK_NUCLEI_RATE / VIK_NUCLEI_CONC
+    only for an explicitly authorized loud phase.
+
+    Flag names are nuclei v3.x (`-rl, -rate-limit` / `-c, -concurrency`);
+    `-rate` is ffuf/httpx naming and makes nuclei exit rc=2 ("flag provided
+    but not defined") — caught live on v3.8.0, 2026-12-08.
+    """
+    rate = os.environ.get("VIK_NUCLEI_RATE", "10")
+    conc = os.environ.get("VIK_NUCLEI_CONC", "5")
+    return f" -rate-limit {rate} -c {conc}"
+
+
 def _tool_install_hint(name: str) -> str | None:
     """Return the install hint/command for a tool name from TOOL_REGISTRY."""
     for t_name, _, t_hint in TOOL_REGISTRY:
@@ -1497,6 +1522,15 @@ def run_cmd(
                     # don't double-mark it as a generic stuck/no-progress kill.)
                     _mark_degraded(watch_phase or "subprocess",
                                    "watchdog SIGKILL (stuck/no progress) — partial coverage")
+                # v-next fix (2026-12-08): if the watchdog just recorded TARGET
+                # BLOCKED, wait for the WAF/firewall null-route to lift BEFORE the
+                # next phase fires. Otherwise post-block phases (post_params
+                # fetches, sqlmap preflight) burn retries against a dead IP and
+                # report false-negative "unreachable / 0 findings" for the rest
+                # of the run. Skipped on user interrupt so Ctrl-C stays responsive.
+                if (getattr(watchdog, "blocked", False)
+                        and sys.exc_info()[0] not in (KeyboardInterrupt, SystemExit)):
+                    _wait_for_block_lift()
 
             finished_at = datetime.now().astimezone()
             duration = (finished_at - started_at).total_seconds()
@@ -1665,6 +1699,11 @@ def run_live(cmd: str, timeout: int = 3600,
                     _mark_degraded(watch_phase or "subprocess",
                                    "watchdog SIGKILL (stuck/no progress) — partial coverage")
                     _mark_truncated_recon(watch_file, watch_phase)
+                # v-next fix (2026-12-08): wait out the null-route before the next
+                # phase fires (same rationale as in run_cmd).
+                if (getattr(watchdog, "blocked", False)
+                        and sys.exc_info()[0] not in (KeyboardInterrupt, SystemExit)):
+                    _wait_for_block_lift()
 
         finished_at = datetime.now().astimezone()
         duration = (finished_at - started_at).total_seconds()
@@ -2835,6 +2874,55 @@ def _sanitize_sqlmap_candidates(candidates: list[str]) -> list[str]:
 # cookie-aware sqlmap run should probe. Only a 404/410 (resource gone) is a true
 # "dead candidate"; every other server response proves the host is reachable.
 _DEAD_HTTP_CODES: frozenset[int] = frozenset({404, 410})
+
+
+def _wait_for_block_lift(max_wait: int = 600, interval: int = 30) -> bool:
+    """Poll the primary target until it answers again after a TARGET BLOCKED.
+
+    A WAF/firewall null-route (e.g. Palo Alto threat-prevention) lifts after a
+    fixed window. Without this wait, every phase that runs immediately after
+    the block burns its retries against a dead IP, marks all candidates
+    unreachable, and reports false-negative "0 findings" for the rest of the
+    run (observed 2026-12-08: post_params ConnectTimeoutError ×5 and sqlmap
+    preflight "all GET candidates unreachable" ran during the block window and
+    gave up, while the target itself recovered within ~6 minutes).
+
+    Returns True once the target answers with ANY HTTP status — a null-route
+    drops SYNs, so any response means the block has lifted — False if it never
+    lifts within max_wait seconds.
+    """
+    target = _PRIMARY_TARGET
+    if not target:
+        log("warn", "TARGET BLOCKED but no primary target pinned — cannot wait for block lift")
+        return False
+    url = target if "://" in target else f"https://{target}"
+    deadline = time.time() + max_wait
+    attempt = 0
+    while time.time() < deadline:
+        attempt += 1
+        try:
+            import urllib.request
+            import urllib.error
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+            })
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    code = resp.getcode()
+            except urllib.error.HTTPError as e:
+                code = e.code  # the server answered — the null-route has lifted
+            log("ok", f"Block lift confirmed — {url} answered HTTP {code} after "
+                      f"{attempt} probe(s); resuming at post-block rate")
+            return True
+        except Exception:
+            pass
+        log("warn", f"Target still blocked (probe {attempt}); retrying in {interval}s "
+                    f"(waiting up to {max_wait}s for the WAF null-route to lift)...")
+        time.sleep(interval)
+    log("warn", f"Block did NOT lift within {max_wait}s — later phases may still "
+                "report false-negative 'unreachable / 0 findings'")
+    return False
 
 
 def _url_reachable(url: str, timeout: int = 8, cookies: str = "", *, allowed_hosts=None) -> bool:
@@ -7056,7 +7144,7 @@ def run_cms_exploit(domain: str, allow_destructive: bool = False) -> bool:
     drupal_poc   = _tool_bin("drupalgeddon2")
     nuclei_bin   = _tool_bin("nuclei")
     from nuclei_scope import nuclei_scope_flags, record_nuclei_coverage
-    nuclei_guard = "".join(" " + flag for flag in nuclei_scope_flags(recon_dir))
+    nuclei_guard = "".join(" " + flag for flag in nuclei_scope_flags(recon_dir)) + _nuclei_rate_flags()
 
     if not os.path.isfile(live_file):
         log("warn", "No httpx_full.txt — run recon first")
@@ -7654,7 +7742,7 @@ def run_rce_scan(domain: str, allow_destructive: bool = False) -> bool:
     # ── Step 2: nuclei CVE templates (Tomcat + JBoss + Log4Shell) ───────────────
     nuclei_bin = _tool_bin("nuclei")
     from nuclei_scope import nuclei_scope_flags, record_nuclei_coverage
-    nuclei_guard = "".join(" " + flag for flag in nuclei_scope_flags(recon_dir))
+    nuclei_guard = "".join(" " + flag for flag in nuclei_scope_flags(recon_dir)) + _nuclei_rate_flags()
     nuclei_rce_out = os.path.join(rce_dir, "nuclei_rce.txt")
     if _which(nuclei_bin):
         targets_file = os.path.join(rce_dir, "java_targets.txt")
@@ -12181,6 +12269,12 @@ Examples:
     args = parser.parse_args()
     if args.no_brain and args.agent:
         parser.error("--agent requires AI and cannot be combined with --no-brain")
+    # Pin the primary target for the post-block retry logic: run_cmd /
+    # run_cmd_args finally-blocks poll _wait_for_block_lift() against this host
+    # after a watchdog TARGET BLOCKED, so later phases don't run inside the
+    # null-route window and report false negatives.
+    global _PRIMARY_TARGET
+    _PRIMARY_TARGET = (getattr(args, "target", "") or "").strip()
     # Start this invocation clean. Pass only its own preflight gaps through
     # dispatch so per-target resets cannot discard failed authentication or
     # wordlist setup, or accidentally inherit another invocation's failures.

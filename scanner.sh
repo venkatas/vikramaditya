@@ -115,6 +115,15 @@ CURL_TIMEOUT=60
 # These are scanned alongside official ProjectDiscovery templates so engagement-
 # specific overrides (e.g. CVE-2025-68645 Zimbra with custom tags) get hit.
 CUSTOM_NUCLEI_TEMPLATES="${CUSTOM_NUCLEI_TEMPLATES:-$SCRIPT_DIR/nuclei-templates}"
+# v-next fix (2026-12-08 tool-eval): OPSEC rate caps on EVERY nuclei run in the
+# scan. nuclei defaults (rate-limit 150 r/s, concurrency 25) are loud enough to
+# trip a fixed-window WAF null-route on sensitive hosts (observed
+# 2026-12-08: the engagement target transient TARGET BLOCKED from a nuclei
+# burst). Override via VIK_NUCLEI_RATE / VIK_NUCLEI_CONC only for an explicitly
+# authorized loud phase. Flag names are nuclei v3.x (-rl/-rate-limit, -c/
+# -concurrency); `-rate` is ffuf naming and makes nuclei exit rc=2.
+# Deliberately unquoted so it word-splits into flags.
+NUCLEI_RATE_FLAGS="-rate-limit ${VIK_NUCLEI_RATE:-10} -c ${VIK_NUCLEI_CONC:-5}"
 # idor/jwt/ssrf/graphql are created only if that check actually runs.
 # An empty dir is "scanned, zero findings"; do not invent those dirs up front.
 mkdir -p "$FINDINGS_DIR"/{upload,xss,sqli,takeover,misconfig,exposure,cves,redirects,auth_bypass,lfi,ssti,cors,smuggling,cloud,manual_review,metasploit,cves_custom,.tmp}
@@ -591,7 +600,7 @@ fi
 # coverage even when --skip sqli is set.
 if tool_ok nuclei && [ -d "$CUSTOM_NUCLEI_TEMPLATES" ] && [ -n "$(ls -A "$CUSTOM_NUCLEI_TEMPLATES" 2>/dev/null)" ]; then
     log_info "Check 1: Custom nuclei templates (${CUSTOM_NUCLEI_TEMPLATES})"
-    nuclei -l "$ORDERED_SCAN" -t "$CUSTOM_NUCLEI_TEMPLATES" \
+    nuclei -l "$ORDERED_SCAN" $NUCLEI_RATE_FLAGS -t "$CUSTOM_NUCLEI_TEMPLATES" \
         -severity low,medium,high,critical -silent \
         -o "$FINDINGS_DIR/cves_custom/nuclei_custom.txt" 2>/dev/null
     _nrc=$?
@@ -606,7 +615,7 @@ if ! skip_has sqli; then
     # 2a. Nuclei
     if tool_ok nuclei; then
         log_step "nuclei SQLi templates..."
-        nuclei -l "$ORDERED_SCAN" -tags sqli -severity medium,high,critical -silent -o "$FINDINGS_DIR/sqli/nuclei_sqli.txt" || true
+        nuclei -l "$ORDERED_SCAN" $NUCLEI_RATE_FLAGS -tags sqli -severity medium,high,critical -silent -o "$FINDINGS_DIR/sqli/nuclei_sqli.txt" || true
     fi
     # 2b. Manual Linear-Scaling Probes
     PARAMS_FILE="$RECON_DIR/urls/with_params.txt"
