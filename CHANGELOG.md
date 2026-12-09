@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased — tool-evaluation gap fixes (verified live 2026-12-08/09)
+
+- recon.sh: detect `.git` exposure by body signature (`ref:` HEAD,
+  `[core]`/`[remote` config) before the Content-Type allowlist. Root cause:
+  Apache serves `/.git/*` with no Content-Type, so real exposures at
+  STATUS=200 were silently dropped. Emits `type=git-head-sig` /
+  `git-config-sig` lines in `exposure/config_files.txt`.
+- recon.sh: port-scan control-port probe (64999/64998/64997) after scanning;
+  a handshake-completing middlebox answering outside the scanned set marks
+  `open_ports.txt` UNVERIFIED via `ports/artifact_warning.txt` plus a recorded
+  `portscan` recon gap. Raw scanner data is retained, not rewritten.
+- hunt.py + scanner.sh: apply OPSEC rate caps (`-rate-limit 10 -c 5`, nuclei
+  v3.x flag names; override via `VIK_NUCLEI_RATE` / `VIK_NUCLEI_CONC`) to all
+  four nuclei invocation sites (2x hunt.py CMS/RCE guards, 2x scanner.sh).
+- hunt.py: `_wait_for_block_lift()` — after a watchdog TARGET BLOCKED, poll the
+  primary target every 30s (up to 600s, realistic UA) in both `run_cmd`
+  finally-blocks before dependent phases continue, eliminating post-block
+  false-negative "unreachable / 0 findings" assessments.
+- README: rewritten for scanability; new "OPSEC and rate limits" section
+  documents all throttle knobs (`THREADS_OVERRIDE`, `RATE_LIMIT_OVERRIDE`,
+  `FFUF_MAXTIME`, `VIK_NUCLEI_RATE`/`_CONC`, phase timeouts,
+  `ARJUN_POST_MAX_URLS`) and the quiet-profile recommendation for sensitive
+  production targets; leak-guard workflow documented under Development.
+- Tests: `tests/test_fixes_20261208.py` (12 regression tests: bash syntax,
+  source invariants, executable signature snippets, live nuclei flag-parse).
+  Full suite 3185 passed, no regressions. Live verification: 0 findings /
+  1 WAF block / untrusted port data -> 10 findings / 0 blocks across five runs.
+
 ## Unreleased — scan follow-up correctness fixes
 
 - Avoid duplicate failed POST discovery inside one invocation. Use the small
