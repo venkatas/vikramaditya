@@ -550,6 +550,39 @@ run_phase5_port_scanning() {
                     && mv "$RECON_DIR/ports/open_ports.txt.new" "$RECON_DIR/ports/open_ports.txt"
             fi
         fi
+        # v-next fix (2026-12-08 tool-eval): control-port probe against
+        # handshake-completing middleboxes. Some upstream devices (cloud LBs /
+        # stateful firewalls) complete the TCP 3-way handshake for EVERY port
+        # and drop the payload afterwards, so naabu/nmap report every scanned
+        # port as open. Observed on 13.232.8.21 (the engagement target):
+        # 9 bogus "open" ports while control probes on 1/12345/44444/55555/
+        # 31337/9999 ALSO handshook. Probe high control ports that are NOT in
+        # the discovered list; if one "opens", flag open_ports.txt as an
+        # artifact (gap record + warning file) so downstream consumers don't
+        # trust it. open_ports.txt itself is left intact — only its trust is
+        # downgraded.
+        if [ -s "$RECON_DIR/ports/open_ports.txt" ] && [ -s "$PORT_TARGET_FILE" ]; then
+            _ctl_host=$(head -1 "$PORT_TARGET_FILE" | sed -E 's#^[a-zA-Z]+://##; s#[/:].*$##')
+            _ctl_hit=""
+            for _cp in 64999 64998 64997; do
+                grep -q "^${_cp}/open$" "$RECON_DIR/ports/open_ports.txt" 2>/dev/null && continue
+                if tool_ok nc; then
+                    nc -z -w 3 "$_ctl_host" "$_cp" >/dev/null 2>&1 && { _ctl_hit="$_cp"; break; }
+                else
+                    (exec 3<>"/dev/tcp/${_ctl_host}/${_cp}") >/dev/null 2>&1 && { _ctl_hit="$_cp"; break; }
+                fi
+            done
+            if [ -n "$_ctl_hit" ]; then
+                printf '%s\n' \
+                    "Control-port probe on $_ctl_host answered on port $_ctl_hit (outside the scanned set)." \
+                    "A handshake-completing middlebox / LB is suspected: open_ports.txt may list" \
+                    "ports that accept TCP but serve nothing. Verify every port manually" \
+                    "(e.g. curl / nc banner grab) before reporting it as open." \
+                    > "$RECON_DIR/ports/artifact_warning.txt"
+                _record_recon_gap portscan "control-port probe answered on port $_ctl_hit of $_ctl_host — handshake-completing middlebox suspected; open_ports.txt is UNVERIFIED (see ports/artifact_warning.txt)"
+                log_warn "Port-scan artifact suspected — see ports/artifact_warning.txt"
+            fi
+        fi
         if [ "$port_failed" -eq 0 ]; then
             log_done "Open ports: $(file_lines "$RECON_DIR/ports/open_ports.txt")"
         else
@@ -2722,6 +2755,34 @@ while IFS= read -r base_url; do
             CT=$(grep -i '^content-type:' "$HEADER_FILE" 2>/dev/null | head -1)
             rm -f "$HEADER_FILE"
             [ "$STATUS" = "200" ] || continue
+
+            # v-next fix (2026-12-08 tool-eval): signature-based .git exposure
+            # detection. Some origins (Apache on the engagement target) serve
+            # /.git/* with NO Content-Type header at all, so the CT allowlist
+            # below silently dropped a REAL .git exposure (ffuf recorded
+            # "content-type":"" for .git/HEAD/.git/config/.git/index while
+            # STATUS=200). Detect by body signature instead — the signatures are
+            # specific enough that the SPA-catchall/soft-404 suppressors cannot
+            # false-positive on them (a catchall shell never starts with 'ref:'
+            # and never carries git's [core]/[remote ...] section headers).
+            case "$path" in
+                */.git/HEAD)
+                    _GIT_SIG=$(printf '%s' "$BODY" | tr -d '[:space:]')
+                    case "$_GIT_SIG" in
+                        ref:*)
+                            _SNIP=$(printf '%s' "$BODY" | head -c 180 | tr '\r\n\t' '   ' | tr -cd '[:print:]')
+                            echo "[EXPOSED] ${base_url}${path} :: status=${STATUS} type=git-head-sig bytes=${#BODY} snippet=${_SNIP}"
+                            continue ;;
+                    esac ;;
+                */.git/config)
+                    _GIT_SIG=$(printf '%s' "$BODY" | tr -d '[:space:]')
+                    case "$_GIT_SIG" in
+                        *'[core]'*|*'[remote'*|*'[branch'*|*'[user'*|*'[url'*|*'[http'*|*'[alias'*|*'[submodule'*)
+                            _SNIP=$(printf '%s' "$BODY" | head -c 180 | tr '\r\n\t' '   ' | tr -cd '[:print:]')
+                            echo "[EXPOSED] ${base_url}${path} :: status=${STATUS} type=git-config-sig bytes=${#BODY} snippet=${_SNIP}"
+                            continue ;;
+                    esac ;;
+            esac
             echo "$CT" | grep -qiE '(javascript|json|text/plain|text/html|text/xml)' || continue
 
             # Body checks — suppress the two known false-positive classes
