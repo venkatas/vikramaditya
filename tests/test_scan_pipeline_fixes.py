@@ -53,6 +53,7 @@ def test_run_vuln_scan_forwards_extended_scanner_skip_names(tmp_path, monkeypatc
     monkeypatch.setattr(hunt, "_update_target_state_from_artifacts", lambda *a, **k: None)
     monkeypatch.setattr(hunt, "_propagate_exposed_paths", lambda *a, **k: 0)
     monkeypatch.setattr(hunt, "_scan_exposed_data_pii", lambda *a, **k: None)
+    monkeypatch.setattr(hunt, "_promote_git_exposure_findings", lambda *a, **k: 0)
     monkeypatch.setattr(hunt, "_runtime_session_id", lambda domain: None)
     monkeypatch.setattr(hunt, "_active_recon_session_id", lambda domain: None)
 
@@ -86,6 +87,7 @@ def test_destructive_opt_in_is_forwarded_to_scanner(tmp_path, monkeypatch):
     monkeypatch.setattr(hunt, "_update_target_state_from_artifacts", lambda *a, **k: None)
     monkeypatch.setattr(hunt, "_propagate_exposed_paths", lambda *a, **k: 0)
     monkeypatch.setattr(hunt, "_scan_exposed_data_pii", lambda *a, **k: None)
+    monkeypatch.setattr(hunt, "_promote_git_exposure_findings", lambda *a, **k: 0)
     monkeypatch.setattr(hunt, "_runtime_session_id", lambda domain: None)
     monkeypatch.setattr(hunt, "_active_recon_session_id", lambda domain: None)
 

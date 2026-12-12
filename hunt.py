@@ -3683,6 +3683,91 @@ def _scan_exposed_data_pii(domain: str, session_id: str | None = None) -> int:
     return n
 
 
+_GIT_SIG_RE = re.compile(r"type=(git-head-sig|git-config-sig)\b")
+_URL_IN_LINE_RE = re.compile(r"https?://[^\s'\"]+")
+
+
+def _promote_git_exposure_findings(domain: str, session_id: str | None = None) -> int:
+    """v10.7.1 — promote recon-layer .git body-signature detections into the findings
+    pipeline. recon.sh Phase 9 writes git-head-sig / git-config-sig hits to
+    exposure/config_files.txt (recon artifacts only), so a confirmed .git exposure
+    never reached findings/ or the VAPT report (2026-12-08 run-5: real exposure,
+    report shipped 10 email-posture findings and missed it). One line per host
+    (http/https variants collapse; https preferred) is written to
+    findings/exposure/git_exposure.txt, which reporter.py ingests via the exposure/
+    SUBDIR_VTYPE mapping (T1552). Rebuilt atomically each run → idempotent on resume."""
+    recon_dir = _resolve_recon_dir(domain, session_id=session_id)
+    cfg = os.path.join(recon_dir, "exposure", "config_files.txt")
+    if not os.path.isfile(cfg):
+        return 0
+    # host -> {"head": (url, branch), "config": (url, remote)}
+    per_host: dict[str, dict[str, tuple[str, str]]] = {}
+    try:
+        lines = open(cfg, errors="ignore").read().splitlines()
+    except OSError:
+        return 0
+    for ln in lines:
+        sig = _GIT_SIG_RE.search(ln)
+        if not sig:
+            continue
+        um = _URL_IN_LINE_RE.search(ln)
+        if not um:
+            continue
+        url = um.group(0)
+        parsed = urlsplit(url)
+        host = parsed.netloc.lower()
+        if not host:
+            continue
+        path = parsed.path
+        kind = "head" if path.rstrip("/").endswith("HEAD") else "config"
+        detail = ""
+        sm = re.search(r"snippet=(.*)$", ln)
+        if sm:
+            detail = sm.group(1).strip()
+        existing = per_host.setdefault(host, {}).get(kind)
+        # Prefer https evidence URLs; keep the first of equal scheme.
+        if existing is None or (url.startswith("https://") and not existing[0].startswith("https://")):
+            per_host[host][kind] = (url, detail)
+    if not per_host:
+        return 0
+
+    out_lines = []
+    for host in sorted(per_host):
+        parts = []
+        head = per_host[host].get("head")
+        if head:
+            branch = head[1].replace("ref:", "").strip() or "unknown"
+            parts.append(f".git/HEAD readable (branch: {branch})")
+        config = per_host[host].get("config")
+        if config:
+            remote = ""
+            rm = re.search(r"url\s*=\s*(\S+)", config[1])
+            if rm:
+                remote = rm.group(1).rstrip(",;")
+                # recon.sh caps the persisted snippet at 180 chars, so the remote
+                # URL is often cut mid-token — mark it instead of shipping a
+                # truncated-looking URL.
+                if len(config[1]) >= 175:
+                    remote += "…"
+            parts.append(f".git/config readable (remote: {remote})" if remote
+                         else ".git/config readable")
+        evidence = head[0] if head else (config[0] if config else f"https://{host}")
+        out_lines.append("[HIGH] " + evidence + " — exposed git repository: "
+                         + "; ".join(parts)
+                         + " — full source history downloadable (git-dumper), "
+                           "remote URL and credentials may leak")
+    findings_dir = _resolve_findings_dir(domain, session_id=session_id, create=True)
+    out = os.path.join(findings_dir, "exposure", "git_exposure.txt")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    try:
+        import storage
+        storage.atomic_write_text(out, "\n".join(out_lines) + "\n", mode=0o600)
+    except Exception:
+        with open(out, "w") as fh:
+            fh.write("\n".join(out_lines) + "\n")
+    return len(out_lines)
+
+
 def _propagate_exposed_paths(domain: str, session_id: str | None = None, limit_paths: int = 20, max_workers: int = 12) -> int:
     recon_dir = _resolve_recon_dir(domain, session_id=session_id)
     findings_dir = _resolve_findings_dir(domain, session_id=session_id, create=True)
@@ -5206,6 +5291,9 @@ def run_recon(
         if propagated:
             log("warn", f"Cross-subdomain propagation surfaced {propagated} additional exposure hit(s)")
         _scan_exposed_data_pii(domain, session_id=active_session_id)  # v10.6.0 — look INSIDE exposed dirs
+        git_promoted = _promote_git_exposure_findings(domain, session_id=active_session_id)
+        if git_promoted:
+            log("warn", f"Promoted {git_promoted} .git exposure host(s) → findings/exposure/git_exposure.txt")
         if not propagated and state.get("waf_hosts"):
             log("info", f"Persistent state: {len(state.get('waf_hosts', []))} WAF-heavy host(s) remembered")
     return ok
@@ -5377,6 +5465,10 @@ def run_vuln_scan(
         if propagated:
             log("warn", f"Cross-subdomain propagation surfaced {propagated} additional exposure hit(s)")
         _scan_exposed_data_pii(domain, session_id=_runtime_session_id(domain) or _active_recon_session_id(domain))  # v10.6.0
+        git_promoted = _promote_git_exposure_findings(
+            domain, session_id=_runtime_session_id(domain) or _active_recon_session_id(domain))
+        if git_promoted:
+            log("warn", f"Promoted {git_promoted} .git exposure host(s) → findings/exposure/git_exposure.txt")
     return ok
 
 

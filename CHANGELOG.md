@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased — findings promotion for recon-layer `.git` exposure (2026-12-12)
+
+- hunt.py: `_promote_git_exposure_findings()` — recon-layer `.git` body-signature
+  detections (`git-head-sig` / `git-config-sig` in `exposure/config_files.txt`)
+  are now promoted into the findings pipeline as one deduplicated `[HIGH]` line
+  per host (http/https variants collapsed, https evidence URL preferred) in
+  `findings/exposure/git_exposure.txt`, wired into both post-recon call sites
+  (RECON + VULN SCAN phases). Closes the 2026-12-08 eval gap where a real
+  exposure was detected in recon but the VAPT report shipped only email/DNS
+  posture findings. Rebuilt atomically each run — idempotent on `--resume`.
+- reporter.py: promoted lines get a dedicated title ("Exposed Git Repository
+  on <host> (source-code and history disclosure)") instead of the generic
+  exposure template; severity/CWE come from the T1552 exposure template.
+- Tests: `tests/test_git_exposure_promotion.py` (6 tests: promotion, dedup,
+  resume idempotence, no-op, multi-host, reporter ingestion);
+  `test_scan_pipeline_fixes.py` stubs updated for the new post-scan hook.
+  Verified end-to-end against a stored session: report went from 10 findings
+  (no exposure) to 11 including VN-001 "Exposed Git Repository", risk 4.7 → 5.8.
+
 ## Unreleased — tool-evaluation gap fixes (verified live 2026-12-08/09)
 
 - recon.sh: detect `.git` exposure by body signature (`ref:` HEAD,

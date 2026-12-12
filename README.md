@@ -214,7 +214,7 @@ Model output is not vulnerability evidence. Review generated actions/findings; s
 | AI slow / unexpected backend | `brain.env` precedence + startup messages; use `--no-brain` for tools-only work. |
 | AWS checks fail despite domain allowlist | Domain filtering is not account authorization; check audit-role permissions and regions ([AWS guide](docs/specialist-workflows.md#aws-whitebox-assessments)). |
 | Port data looks wrong (every port "open") | Middlebox suspected — check `ports/artifact_warning.txt`; the tool already flags it and records a recon gap. |
-| `.git` exposure missed by a report | Detection lives in `recon/.../exposure/config_files.txt` (`git-head-sig` / `git-config-sig`); cross-reference recon artifacts when a report shows zero. |
+| `.git` exposure and report mismatch | Detection lives in `recon/.../exposure/config_files.txt` (`git-head-sig` / `git-config-sig`) and is auto-promoted to `findings/.../exposure/git_exposure.txt` (report finding "Exposed Git Repository"); check both when a report shows zero. |
 | Scan blocked mid-run by WAF | Tool polls for block lift (≤600s). If it reports the block did not lift, later phases may be false negatives — resume after the window. |
 
 ## Architecture

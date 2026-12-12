@@ -1280,6 +1280,14 @@ def load_findings(findings_dir: str) -> list:
                         _dfx = re.match(r'\[POC\]\[([VRG])\]', line, re.I)
                         if _dfx and _dfx.group(1).upper() != "V":
                             _demote_to_lead(finding, "reflected XSS (dalfox, executable context unproven)")
+                    elif vtype == "exposure" and "exposed git repository" in line.lower():
+                        # Promoted from recon by hunt.py::_promote_git_exposure_findings
+                        # (git-head-sig / git-config-sig body signatures) — give it a
+                        # dedicated title instead of the generic exposure template.
+                        _gh = re.search(r"https?://([^/\s]+)", line)
+                        finding["title"] = ("Exposed Git Repository on "
+                                            f"{_gh.group(1) if _gh else 'target'} "
+                                            "(source-code and history disclosure)")
                     for poc_key, poc_text in all_pocs.items():
                         if poc_key in line or line[:60] in poc_key:
                             finding["poc"] = poc_text
